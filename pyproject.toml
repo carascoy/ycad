@@ -1,7 +1,7 @@
 [project]
 name = "ycad"
 version = "0.1.0"
-description = "Add your description here"
+description = "git diff for CAD: see exactly what changed in a design, in plain language."
 readme = "README.md"
 authors = [
     { name = "Yan Carasco", email = "yancarasco2021@gmail.com" }
