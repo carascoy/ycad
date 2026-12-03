@@ -1,3 +1,5 @@
+import io
+import subprocess
 import sys
 import xml.etree.ElementTree as ET
 import zipfile
@@ -16,8 +18,8 @@ def ftm(value: str | None) -> str:
     return f"{float(value):.2f}"
 
 
-def read_circles(path: str) -> dict:
-    """Read every sketch circle from a .FCStd file.
+def read_circles(path: str | io.BytesIO) -> dict:
+    """Read every sketch circle from a .FCStd file. (a path or an in-memory file)
 
     Returns a dict keyed by label (e.g. "Sketch001 > 1-Circle") using
     FreeCAD's permanent geometry id. Each value holds "radius", "x" and
@@ -68,8 +70,26 @@ def show_changes(old: dict, new: dict) -> None:
                     )
 
 
+def git_version(path: str, commit: str = "HEAD") -> io.BytesIO:
+    """Return a file as it was in a git commit, ready for zipfile."""
+    result = subprocess.run(
+        ["git", "show", f"{commit}:./{path}"],
+        capture_output=True,
+        check=True,
+    )
+    return io.BytesIO(result.stdout)
+
+
 def main() -> None:
-    old = read_circles(sys.argv[1])
-    new = read_circles(sys.argv[2])
+    args = sys.argv[1:]
+    if args and args[0] == "diff":
+        args = args[1:]
+
+    if len(args) == 1:
+        old = read_circles(git_version(args[0]))
+        new = read_circles(args[0])
+    else:
+        old = read_circles(args[0])
+        new = read_circles(args[1])
 
     show_changes(old, new)
