@@ -6,7 +6,8 @@ UNITS = {"radius": "mm", "x": "mm", "y": "mm"}
 RED = "\033[31m"
 GREEN = "\033[32m"
 RESET = "\033[0m"
-ARROW = '→'
+ARROW = "→"
+
 
 def ftm(value: str | None) -> str:
     """Format a number as text with 2 decimals, or "?" if it's missing."""
@@ -62,7 +63,9 @@ def show_changes(old: dict, new: dict) -> None:
                 before = old[label][key]
                 after = new[label][key]
                 if before != after:
-                    print(f"  {key}: {RED}{ftm(before)}{RESET} {ARROW} {GREEN}{ftm(after)}{RESET} {UNITS.get(key, '')}")
+                    print(
+                        f"  {key}: {RED}{ftm(before)}{RESET} {ARROW} {GREEN}{ftm(after)}{RESET} {UNITS.get(key, '')}"
+                    )
 
 
 def main() -> None:
