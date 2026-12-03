@@ -44,9 +44,18 @@ def read_circles(path: str) -> dict:
             }
     return found
 
+def show_changes(old: dict, new:dict) -> None:
+    for label in old.keys() | new.keys():
+        if label not in new:
+            print(f"{label}: Removed")
+        elif label not in old:
+            print(f"{label}: Added")
+        elif old[label] != new[label]:
+            print(f"{label}: Changed")
+
 
 def main() -> None:
-    path = sys.argv[1]
+    old = read_circles(sys.argv[1])
+    new = read_circles(sys.argv[2])
 
-    circles = read_circles(path)
-    print(circles)
+    show_changes(old, new)
