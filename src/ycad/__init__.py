@@ -2,6 +2,11 @@ import sys
 import xml.etree.ElementTree as ET
 import zipfile
 
+UNITS = {"radius": "mm", "x": "mm", "y": "mm"}
+RED = "\033[31m"
+GREEN = "\033[32m"
+RESET = "\033[0m"
+ARROW = '→'
 
 def ftm(value: str | None) -> str:
     """Format a number as text with 2 decimals, or "?" if it's missing."""
@@ -44,14 +49,20 @@ def read_circles(path: str) -> dict:
             }
     return found
 
-def show_changes(old: dict, new:dict) -> None:
+
+def show_changes(old: dict, new: dict) -> None:
     for label in old.keys() | new.keys():
         if label not in new:
-            print(f"{label}: Removed")
+            print(f"{RED}{label}: Removed{RESET}")
         elif label not in old:
-            print(f"{label}: Added")
+            print(f"{GREEN}{label}: Added{RESET}")
         elif old[label] != new[label]:
             print(f"{label}: Changed")
+            for key in old[label]:
+                before = old[label][key]
+                after = new[label][key]
+                if before != after:
+                    print(f"  {key}: {RED}{ftm(before)}{RESET} {ARROW} {GREEN}{ftm(after)}{RESET} {UNITS.get(key, '')}")
 
 
 def main() -> None:
