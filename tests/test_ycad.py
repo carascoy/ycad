@@ -1,9 +1,15 @@
+import io
+import os
 import shutil
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
+import zipfile
 from pathlib import Path
 
+import pytest
+
+import ycad
 from ycad import (
     ARROW,
     GREEN,
@@ -19,6 +25,15 @@ from ycad import (
 )
 
 FIXTURES = Path(__file__).parent / "fixtures"
+
+
+@pytest.fixture(autouse=True)
+def plain_git_config(monkeypatch):
+    """Ignore the computer's own git settings (like a global ycad.decimals),
+    and put DECIMALS back after each test, so every test starts the same."""
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setattr(ycad, "DECIMALS", 2)
 
 
 def test_finds_the_circle():
@@ -142,7 +157,8 @@ def test_constraint_change_is_reported(capsys):
 
     printed = capsys.readouterr().out
     assert "        Sketch001\n" in printed
-    assert f"            Constraints: {RED}1{RESET} {ARROW} {GREEN}0{RESET}" in printed
+    # v2 lost the constraint pinning the circle's center to the origin.
+    assert f"{RED}- Coincident (Circle 1 center, Origin){RESET}" in printed
 
 
 def test_minus_zero_is_not_a_change(capsys):
@@ -305,3 +321,199 @@ def test_header_leads_with_type_when_renamed(capsys):
         model["types"]["Pad"] = "Pad"
     show_changes(old, new)
     assert capsys.readouterr().out.startswith("Base plate [Pad] (renamed from Pad)")
+
+
+# --- Tests on a file saved by real FreeCAD 1.1.4 with niche features -------
+# (spreadsheet, formula, threaded Hole, Revolution, Mirrored, Fillet, datum
+# plane, ellipse, B-spline, radius constraint, material, rotated Body).
+
+NICHE = FIXTURES / "bracket-v3-niche.FCStd"
+
+
+def niche_with(edit) -> dict:
+    """Read the niche file after changing its Document.xml in memory."""
+    with zipfile.ZipFile(NICHE) as z:
+        root = ET.fromstring(z.read("Document.xml"))
+    edit(root.find("ObjectData"))
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w") as z:
+        z.writestr("Document.xml", ET.tostring(root))
+    out.seek(0)
+    return read_file(out)
+
+
+def tag_of(data: ET.Element, obj: str, prop: str) -> ET.Element:
+    found = data.find(f"Object[@name='{obj}']/Properties/Property[@name='{prop}']/*")
+    assert found is not None, f"{obj}.{prop} not in the fixture"
+    return found
+
+
+def diff_niche(capsys, edit) -> str:
+    show_changes(read_file(str(NICHE)), niche_with(edit))
+    return capsys.readouterr().out
+
+
+def test_dimension_change_is_shown(capsys):
+    def edit(data):
+        for c in tag_of(data, "Sketch001", "Constraints").findall("Constrain"):
+            if c.get("Type") == "11":  # Radius
+                c.set("Value", "8.0")
+                break
+
+    printed = diff_niche(capsys, edit)
+    assert "            Radius (Circle 1)\n" in printed
+    assert f"Value: {RED}6.5{RESET} {ARROW} {GREEN}8{RESET} mm" in printed
+
+
+def test_formula_change_shows_the_formula(capsys):
+    def edit(data):
+        formula = tag_of(data, "Pad", "ExpressionEngine").find("Expression")
+        assert formula is not None
+        formula.set("expression", "Params.plate_t * 2")
+
+    printed = diff_niche(capsys, edit)
+    assert (
+        f"Length (formula): {RED}Params.plate_t{RESET} {ARROW} "
+        f"{GREEN}Params.plate_t * 2{RESET}"
+    ) in printed
+
+
+def test_spreadsheet_cell_change(capsys):
+    def edit(data):
+        for cell in tag_of(data, "Params", "cells").findall("Cell"):
+            if cell.get("address") == "B1":
+                cell.set("content", "=14 mm")
+
+    printed = diff_niche(capsys, edit)
+    assert (
+        f"Cell B1 (plate_t): {RED}12 mm{RESET} {ARROW} {GREEN}14 mm{RESET}" in printed
+    )
+
+
+def test_fillet_edges_are_shown(capsys):
+    def edit(data):
+        base = tag_of(data, "Fillet", "Base")
+        for sub in base.findall("Sub")[2:]:
+            base.remove(sub)
+
+    printed = diff_niche(capsys, edit)
+    assert "Revolution (Edge1, Edge2, Edge5, Edge8)" in printed
+    assert "Revolution (Edge1, Edge2)" in printed
+
+
+def test_dropdown_shows_the_option_name(capsys):
+    def edit(data):
+        tag_of(data, "Pocket", "Type").set("value", "0")
+
+    printed = diff_niche(capsys, edit)
+    assert f"Type: {RED}ThroughAll{RESET} {ARROW} {GREEN}Length{RESET}" in printed
+
+
+def test_links_show_your_names(capsys):
+    def edit(data):
+        tag_of(data, "RingProfile", "Label").set("value", "Ring sketch")
+        tag_of(data, "Revolution", "Angle").set("value", "180.0")
+
+    printed = diff_niche(capsys, edit)
+    assert "Ring sketch [Sketch] (renamed from RingProfile)" in printed
+    assert f"Angle: {RED}360{RESET} {ARROW} {GREEN}180{RESET} °" in printed
+
+
+def test_new_features_list_their_settings(capsys):
+    show_changes(read_file(str(FIXTURES / "bracket-v1.FCStd")), read_file(str(NICHE)))
+    printed = capsys.readouterr().out
+    assert "Thread Size: M1.2x0.25" in printed, "saved dropdown list is used"
+    assert "Radius: 4 mm" in printed and "Base: Revolution (Edge1" in printed
+    assert "Mirror Plane: YZ-plane" in printed, "links show your names"
+    assert "Suppressed: yes" in printed
+    assert "Cell B1 (plate_t): 12 mm" in printed
+    assert "+ Ellipse 2: 6 × 3 mm at (28, 0)" in printed
+    assert "+ B-spline 3: 3 control points, degree 2 (construction)" in printed
+    assert "+ Radius (Circle 1): 6.5 mm" in printed
+    assert "+ Radius (Circle 1) #2: 6.5 mm" in printed, "duplicates are numbered"
+
+
+def test_material_named_and_shown_once(capsys):
+    show_changes(read_file(str(FIXTURES / "bracket-v1.FCStd")), read_file(str(NICHE)))
+    printed = capsys.readouterr().out
+    assert (
+        f"Shape Material: {RED}Default{RESET} {ARROW} {GREEN}Aluminum 6061-T6{RESET}"
+        in printed
+    )
+    assert printed.count("Shape Material") == 1, "features inherit it from the Body"
+
+
+def test_formula_added_and_empty_description(capsys):
+    show_changes(read_file(str(FIXTURES / "bracket-v1.FCStd")), read_file(str(NICHE)))
+    printed = capsys.readouterr().out
+    assert (
+        f"Length (formula): {RED}(none){RESET} {ARROW} {GREEN}Params.plate_t{RESET}"
+        in printed
+    )
+    assert f"Description: {RED}(empty){RESET} {ARROW}" in printed
+
+
+def test_moved_bspline_point_is_reported(capsys):
+    def edit(data):
+        geoms = tag_of(data, "Sketch001", "Geometry")
+        for geom in geoms.findall("Geometry"):
+            pole = geom.find("BSplineCurve/Pole")
+            if pole is not None:
+                pole.set("X", "-30.0")
+                break
+
+    printed = diff_niche(capsys, edit)
+    assert "            B-spline 3\n" in printed
+    assert f"Point 1 x: {RED}-36{RESET} {ARROW} {GREEN}-30{RESET} mm" in printed
+
+
+# --- How many decimals ------------------------------------------------------
+
+
+def test_more_decimals_show_more_detail(monkeypatch):
+    monkeypatch.setattr(ycad, "DECIMALS", 4)
+    assert ftm("11.0876859999999997") == "11.0877"
+    assert ftm("10.0000") == "10"
+
+
+def test_zero_decimals_keeps_whole_numbers():
+    ycad.DECIMALS = 0
+    assert ftm("10.0") == "10", "10 must not lose its zero"
+    assert ftm("6.5") == "6", "rounds like Python: half to even"
+
+
+def test_decimals_flag(monkeypatch, capsys):
+    v1, v2 = str(FIXTURES / "bracket-v1.FCStd"), str(FIXTURES / "bracket-v2.FCStd")
+    monkeypatch.setattr(sys, "argv", ["git-ycad", "--decimals", "4", v1, v2])
+    main()
+    printed = capsys.readouterr().out
+    assert f"Radius: {RED}11.0877{RESET} {ARROW} {GREEN}5.3209{RESET} mm" in printed
+
+
+def test_decimals_from_git_config(tmp_path, monkeypatch, capsys):
+    make_repo(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    subprocess.run(["git", "config", "ycad.decimals", "3"], check=True)
+    monkeypatch.setattr(sys, "argv", ["git-ycad", "diff", "bracket.FCStd"])
+    main()
+    assert "11.088" in capsys.readouterr().out
+
+
+def test_flag_beats_git_config(tmp_path, monkeypatch, capsys):
+    make_repo(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    subprocess.run(["git", "config", "ycad.decimals", "3"], check=True)
+    monkeypatch.setattr(
+        sys, "argv", ["git-ycad", "diff", "--decimals", "1", "bracket.FCStd"]
+    )
+    main()
+    assert f"Radius: {RED}11.1{RESET}" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("bad", ["abc", "-1", "99", ""])
+def test_bad_decimals_value_explains_itself(monkeypatch, bad):
+    monkeypatch.setattr(
+        sys, "argv", ["git-ycad", "a.FCStd", "b.FCStd", "--decimals", bad]
+    )
+    with pytest.raises(SystemExit, match="whole number from 0 to 10"):
+        main()
