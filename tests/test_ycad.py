@@ -102,7 +102,9 @@ def test_git_version_returns_the_committed_file(tmp_path, monkeypatch):
     make_repo(tmp_path)
     monkeypatch.chdir(tmp_path)
 
-    old = read_file(git_version("bracket.FCStd"))
+    committed = git_version("bracket.FCStd")
+    assert committed is not None, "the file is in the last commit"
+    old = read_file(committed)
 
     assert ftm(old["shapes"]["Sketch001"]["Circle 1"]["radius"][0]) == "11.09"
 
@@ -517,3 +519,151 @@ def test_bad_decimals_value_explains_itself(monkeypatch, bad):
     )
     with pytest.raises(SystemExit, match="whole number from 0 to 10"):
         main()
+
+
+# --- Broken input: always a plain message, never a Python traceback --------
+
+
+def write_zip(path: Path, files: dict[str, str | bytes]) -> str:
+    with zipfile.ZipFile(path, "w") as z:
+        for name, content in files.items():
+            z.writestr(name, content)
+    return str(path)
+
+
+@pytest.mark.parametrize(
+    ("make", "message"),
+    [
+        (lambda p: p.write_bytes(b""), "isn't a zip archive"),
+        (lambda p: p.write_text("hello"), "isn't a zip archive"),
+        (
+            lambda p: p.write_bytes(
+                (FIXTURES / "bracket-v1.FCStd").read_bytes()[:5000]
+            ),
+            "isn't a zip archive",
+        ),
+        (lambda p: write_zip(p, {"GuiDocument.xml": "<x/>"}), "no Document.xml inside"),
+        (
+            lambda p: write_zip(p, {"Document.xml": "<Document><Obj"}),
+            "Document.xml is damaged",
+        ),
+        (
+            lambda p: write_zip(p, {"Document.xml": bytes(range(256))}),
+            "Document.xml is damaged",
+        ),
+    ],
+)
+def test_broken_files_get_a_plain_message(tmp_path, monkeypatch, make, message):
+    bad = tmp_path / "bad.FCStd"
+    make(bad)
+    good = str(FIXTURES / "bracket-v1.FCStd")
+    monkeypatch.setattr(sys, "argv", ["git-ycad", good, str(bad)])
+    with pytest.raises(SystemExit, match=message):
+        main()
+
+
+def test_missing_file_and_folder(monkeypatch, tmp_path):
+    good = str(FIXTURES / "bracket-v1.FCStd")
+    monkeypatch.setattr(sys, "argv", ["git-ycad", good, "nope.FCStd"])
+    with pytest.raises(SystemExit, match="no such file"):
+        main()
+    monkeypatch.setattr(sys, "argv", ["git-ycad", good, str(tmp_path)])
+    with pytest.raises(SystemExit, match="is a folder"):
+        main()
+
+
+def test_strange_values_are_shown_not_crashed_on(tmp_path, capsys):
+    doc = """<Document><Objects><Object type="PartDesign::Pad" name="Pad"/></Objects>
+    <ObjectData><Object name="Pad"><Properties>
+    <Property name="Type" type="App::PropertyEnumeration"><Integer value="99"/></Property>
+    <Property name="Placement" type="App::PropertyPlacement">
+        <PropertyPlacement Px="abc" A="zz"/></Property>
+    <Property name="Geometry" type="Part::PropertyGeometryList"><GeometryList>
+        <Geometry><Circle Radius="x"/></Geometry><Geometry/></GeometryList></Property>
+    <Property name="Constraints" type="Sketcher::PropertyConstraintList"><ConstraintList>
+        <Constrain Type="11" Value="q" First="7" Second="x"/><Constrain Type="999"/>
+    </ConstraintList></Property>
+    <Property name="NoValue" type="App::PropertyFloat"/>
+    </Properties></Object></ObjectData></Document>"""
+    show_changes(
+        read_model([]),
+        read_file(write_zip(tmp_path / "odd.FCStd", {"Document.xml": doc})),
+    )
+    printed = capsys.readouterr().out
+    assert "Type: 99" in printed, "an unknown dropdown option shows its number"
+    assert "+ Circle ?: radius x mm" in printed
+    assert "+ Constraint type 999" in printed
+
+
+def test_new_file_shows_everything_added(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    subprocess.run(["git", "init", "-q"], check=True)
+    shutil.copy(FIXTURES / "bracket-v1.FCStd", "new.FCStd")
+    monkeypatch.setattr(sys, "argv", ["git-ycad", "diff", "new.FCStd"])
+    main()
+    captured = capsys.readouterr()
+    assert "isn't in the last commit yet" in captured.err
+    assert f"{GREEN}+ Body{RESET}" in captured.out
+
+
+def test_deleted_file_shows_everything_removed(tmp_path, monkeypatch, capsys):
+    make_repo(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "bracket.FCStd").unlink()
+    monkeypatch.setattr(sys, "argv", ["git-ycad", "diff", "bracket.FCStd"])
+    main()
+    captured = capsys.readouterr()
+    assert "was deleted" in captured.err
+    assert f"{RED}- Body{RESET}" in captured.out
+
+
+def test_outside_a_repo_explains_how_to_compare(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path.parent))
+    shutil.copy(FIXTURES / "bracket-v1.FCStd", "b.FCStd")
+    monkeypatch.setattr(sys, "argv", ["git-ycad", "diff", "b.FCStd"])
+    with pytest.raises(SystemExit, match="not inside a git repository"):
+        main()
+
+
+def test_no_arguments_prints_usage(monkeypatch, capsys):
+    monkeypatch.setattr(sys, "argv", ["git-ycad"])
+    main()
+    assert "usage:" in capsys.readouterr().out
+
+
+# --- Things the online example models taught us -----------------------------
+
+
+def test_colours_show_as_hex_and_small_changes_count():
+    assert ycad.read_color("2462569727") == "#92C7D4"
+    assert ycad.read_color("2462569600") == "#92C7D480", "not opaque: alpha shown"
+    assert ftm("2462569727") != ftm("2462569728"), "big numbers keep every digit"
+
+
+def test_python_objects_show_what_they_are():
+    tag = ET.fromstring(
+        '<Python value="Ik1hdGVyaWFsIg==" encoded="yes" module="ArchMaterial" '
+        'class="_ArchMaterial"/>'
+    )
+    assert ycad.read_python(tag) == "ArchMaterial._ArchMaterial: Material"
+
+
+def test_cross_file_links_show_their_target():
+    tag = ET.fromstring(
+        '<XLink file="" stamp="" name="Assembly" count="1"><Sub value="Boom.Edge53"/></XLink>'
+    )
+    assert ycad.read_link(tag) == "Assembly (Boom.Edge53)"
+
+
+def test_text_lists_and_maps_show_their_items():
+    texts = ET.fromstring(
+        '<StringList count="2"><String value="Kitchen"/><String value="2.50"/></StringList>'
+    )
+    assert ycad.read_value(texts) == "[Kitchen, 2.5]"
+    table = ET.fromstring(
+        '<Map count="1"><Item key="Density" value="2700 kg/m^3"/></Map>'
+    )
+    assert ycad.read_value(table) == "[Density: 2700 kg/m^3]"
+    empty = ET.fromstring('<StringList count="0"></StringList>')
+    assert ycad.read_value(empty) == "0"

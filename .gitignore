@@ -1,2 +1,8 @@
 scratch/
 tools/
+
+# Python caches (rebuilt automatically)
+__pycache__/
+
+# FreeCAD writes a backup next to each file it saves
+*.FCBak

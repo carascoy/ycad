@@ -1,5 +1,7 @@
+import base64
 import io
 import math
+import os
 import re
 import subprocess
 import sys
@@ -127,6 +129,17 @@ ENUMS = {
 }
 
 
+def to_degrees(value: str | None) -> str | None:
+    """Radians (how FreeCAD stores some angles) to degrees, as text.
+
+    A value that isn't a number is returned as-is: shown, never a crash.
+    """
+    try:
+        return str(math.degrees(float(value or "")))
+    except ValueError:
+        return value
+
+
 def ftm(value: str | None) -> str:
     """Format a value for display, the way CAD apps show numbers.
 
@@ -147,19 +160,42 @@ def ftm(value: str | None) -> str:
         return value  # not a number (a name...): show it as-is
     if math.isinf(number) or math.isnan(number):
         return str(number)
-    if abs(number) >= 1e9:  # absurdly large: short scientific form
-        return f"{number:.3g}"
+    if abs(number) >= 1e15:  # beyond what a float holds exactly: e-notation
+        return f"{number:.15g}"
     text = f"{number:.{DECIMALS}f}"
     if "." in text:  # 10.50 -> 10.5, 10.00 -> 10 (but never 10 -> 1)
         text = text.rstrip("0").rstrip(".")
     return text
 
 
-def load_objects(path: str | io.BytesIO) -> list[ET.Element]:
-    """Open a .FCStd file (a path or an in-memory file) and return its objects."""
-    with zipfile.ZipFile(path) as z:
-        source = z.read("Document.xml").decode()
-    root = ET.fromstring(source)
+class YcadError(Exception):
+    """A problem to tell the user in one plain line (no Python traceback)."""
+
+
+def load_objects(path: str | io.BytesIO, name: str = "") -> list[ET.Element]:
+    """Open a .FCStd file (a path or an in-memory file) and return its objects.
+
+    Raises YcadError with a plain explanation if it isn't a usable FreeCAD file.
+    """
+    name = name or (path if isinstance(path, str) else "file")
+    try:
+        with zipfile.ZipFile(path) as z:
+            source = z.read("Document.xml")
+        root = ET.fromstring(source)
+    except FileNotFoundError:
+        raise YcadError(f"{name}: no such file") from None
+    except IsADirectoryError:
+        raise YcadError(f"{name}: is a folder, not a .FCStd file") from None
+    except zipfile.BadZipFile:
+        raise YcadError(
+            f"{name}: not a FreeCAD file (it isn't a zip archive; empty or cut short?)"
+        ) from None
+    except KeyError:
+        raise YcadError(
+            f"{name}: not a FreeCAD file (no Document.xml inside)"
+        ) from None
+    except ET.ParseError as error:
+        raise YcadError(f"{name}: Document.xml is damaged ({error})") from None
     # Document.xml lists every object twice: names only in <Objects>, then
     # the real data in <ObjectData>. Only the data matters.
     data = root.find("ObjectData")
@@ -198,7 +234,43 @@ def read_link(tag: ET.Element) -> str | None:
         )
     if tag.tag == "LinkList":
         return ", ".join(link.get("value", "") for link in tag.findall("Link"))
+    if tag.tag == "XLink":  # can point into another file (assemblies do)
+        subs = [s.get("value", "") for s in tag.findall("Sub") if s.get("value")]
+        target = tag.get("name", "")
+        if tag.get("file"):
+            target = f"{tag.get('file')}#{target}"
+        return f"{target} ({', '.join(subs)})" if subs else target
     return None
+
+
+def read_color(value: str) -> str:
+    """FreeCAD packs a colour into one number (0xRRGGBBAA): show it as hex.
+
+    2462569727 -> '#92C7D4'. The last pair is opacity, only shown when the
+    colour isn't fully opaque.
+    """
+    if not value.isdigit():
+        return value
+    rgba = f"{int(value):08X}"
+    return f"#{rgba[:6]}" if rgba.endswith("FF") else f"#{rgba}"
+
+
+def read_python(tag: ET.Element) -> str:
+    """A Python-scripted object (Arch, Draft, Assembly...): what it is + its state.
+
+    Saved as module + class, plus its state, often base64-encoded.
+    """
+    kind = ".".join(part for part in (tag.get("module"), tag.get("class")) if part)
+    state = tag.get("value", "")
+    if tag.get("encoded") == "yes":
+        try:
+            state = base64.b64decode(state).decode()
+        except ValueError:  # bad base64 or not text (both are ValueErrors)
+            pass  # not decodable: compare the raw text, never hide it
+    state = state.strip('"')
+    if state in ("", "null"):
+        return kind
+    return f"{kind}: {state}" if kind else state
 
 
 def read_enum(prop: ET.Element, kind: str, name: str) -> str | None:
@@ -225,13 +297,37 @@ def read_value(tag: ET.Element | None) -> str | None:
     if tag.tag == "PropertyMaterial":  # a material ID: show its name
         uuid = tag.get("uuid", "")
         return MATERIAL_NAMES.get(uuid, uuid)
+    if tag.tag == "PropertyColor":
+        return read_color(tag.get("value", ""))
+    if tag.tag == "Python":
+        return read_python(tag)
     if "value" in tag.attrib:  # most properties: <Float value="10.0"/>
         return tag.get("value")
-    if "count" in tag.attrib:  # lists: how many constraints, shapes...
+    items = read_list(tag)
+    if items is not None:
+        return items
+    if "count" in tag.attrib:  # an empty list, or one ycad can't spell out
         return tag.get("count")
     # Anything else (vectors, placements...): all its numbers, formatted,
     # so a change still shows up instead of being hidden.
     return "(" + ", ".join(ftm(v) for v in tag.attrib.values()) + ")"
+
+
+def read_list(tag: ET.Element) -> str | None:
+    """Spell out a list property, so changing one item shows (not just a count).
+
+    Text and number lists: [Kitchen, Bathroom]. Maps: [Density: 2700 kg/m^3].
+    Lists of points: [(0, 0, 0), (10, 0, 0)].
+    """
+    parts = []
+    for item in tag:
+        if "key" in item.attrib:  # a map: key -> value
+            parts.append(f"{item.get('key')}: {item.get('value', '')}")
+        elif "value" in item.attrib:
+            parts.append(ftm(item.get("value")))
+        elif item.attrib:  # a point or other small group of numbers
+            parts.append("(" + ", ".join(ftm(v) for v in item.attrib.values()) + ")")
+    return f"[{', '.join(parts)}]" if parts else None
 
 
 def read_placement(name: str, tag: ET.Element) -> dict:
@@ -245,7 +341,7 @@ def read_placement(name: str, tag: ET.Element) -> dict:
         # The placement angle is stored in radians (unlike angle properties),
         # so convert it to degrees to match everything else.
         if attr == "A" and value is not None:
-            value = str(math.degrees(float(value)))
+            value = to_degrees(value)
         parts[f"{name} {part}"] = (value, unit)
     return parts
 
@@ -274,8 +370,8 @@ def read_cells(tag: ET.Element) -> dict:
     return cells
 
 
-# Properties shown another way: geometry and constraints item by item,
-# formulas one by one, container lists as the tree itself.
+# Properties listed item by item instead (see read_shapes / read_constraints),
+# so their raw counts would only repeat what's shown.
 LISTED_ELSEWHERE = {
     ("Geometry", "Part::PropertyGeometryList"),
     ("Constraints", "Sketcher::PropertyConstraintList"),
@@ -354,7 +450,7 @@ def read_shape(tag: ET.Element) -> tuple[str, dict]:
     for attr, (shown, unit) in attrs.items():
         value = tag.get(attr)
         if unit == "rad" and value is not None:
-            value, unit = str(math.degrees(float(value))), "°"
+            value, unit = to_degrees(value), "°"
         if attr == "IsPeriodic" and value is not None:
             value = "true" if value == "1" else "false"
         values[shown] = (value, unit)
@@ -429,7 +525,10 @@ POINT_NAMES = {"1": "start", "2": "end", "3": "center"}
 
 def shape_name(index: str, pos: str, names: list[str]) -> str | None:
     """Name the shape a constraint points at: 'Line 2 end', 'X axis'..."""
-    i = int(index)
+    try:
+        i = int(index)
+    except ValueError:
+        return f"Shape {index!r}"  # unreadable reference: show it, don't crash
     if i == -2000:  # FreeCAD's "nothing here"
         return None
     if i == -1 and pos == "1":  # the start of the X axis is the sketch's origin
@@ -467,15 +566,20 @@ def read_constraints(objects: list[ET.Element]) -> dict:
             names.append(f"{kind} {geo_id}")
         items: dict[str, dict] = {}
         for c in constraints.findall("Constrain"):
-            number = int(c.get("Type", "0"))
-            kind = CONSTRAINT_TYPES[number] if number < len(CONSTRAINT_TYPES) else "?"
+            text = c.get("Type", "0")
+            number = int(text) if text.isdigit() else len(CONSTRAINT_TYPES)
+            if number < len(CONSTRAINT_TYPES):
+                kind = CONSTRAINT_TYPES[number]
+            else:  # a type this FreeCAD version doesn't have: say so
+                kind = f"Constraint type {text}"
             if kind == "Internal alignment":
                 continue  # FreeCAD manages these itself (an ellipse's axes)
             refs = [
                 shape_name(c.get(which, "-2000"), c.get(which + "Pos", "0"), names)
                 for which in ("First", "Second", "Third")
             ]
-            key = f"{kind} ({', '.join(r for r in refs if r)})"
+            shown = [r for r in refs if r]
+            key = f"{kind} ({', '.join(shown)})" if shown else kind
             if c.get("Name"):
                 key = f'"{c.get("Name")}" {key}'
             base, n = key, 2
@@ -485,7 +589,7 @@ def read_constraints(objects: list[ET.Element]) -> dict:
             if kind in DIMENSION_UNITS:
                 value, unit = c.get("Value"), DIMENSION_UNITS[kind]
                 if unit == "rad" and value is not None:
-                    value, unit = str(math.degrees(float(value))), "°"
+                    value, unit = to_degrees(value), "°"
                 values["value"] = (value, unit)
             values["driving"] = ("true" if c.get("IsDriving") != "0" else "false", "")
             values["active"] = ("true" if c.get("IsActive") != "0" else "false", "")
@@ -522,9 +626,9 @@ def read_tree(objects: list[ET.Element]) -> dict:
     return tree
 
 
-def read_file(path: str | io.BytesIO) -> dict:
+def read_file(path: str | io.BytesIO, name: str = "") -> dict:
     """Read everything ycad compares from a .FCStd file."""
-    return read_model(load_objects(path))
+    return read_model(load_objects(path, name))
 
 
 def read_model(objects: list[ET.Element]) -> dict:
@@ -841,13 +945,31 @@ def show_changes(old: dict, new: dict) -> None:
         print("\n\n".join(blocks))
 
 
-def git_version(path: str, commit: str = "HEAD") -> io.BytesIO:
-    """Return a file as it was in a git commit, ready for zipfile."""
-    result = subprocess.run(
-        ["git", "show", f"{commit}:./{path}"],
-        capture_output=True,
-        check=True,
-    )
+def git_version(path: str, commit: str = "HEAD") -> io.BytesIO | None:
+    """Return a file as it was in a git commit, ready for zipfile.
+
+    None means the file isn't in that commit yet (a new file).
+    """
+    try:
+        result = subprocess.run(
+            ["git", "show", f"{commit}:./{path}"],
+            capture_output=True,
+            check=True,
+        )
+    except FileNotFoundError:
+        raise YcadError("git isn't installed (or not on PATH)") from None
+    except subprocess.CalledProcessError as error:
+        message = error.stderr.decode(errors="replace").lower()
+        if "not a git repository" in message:
+            raise YcadError(
+                "not inside a git repository. "
+                "To compare two files directly: git ycad old.FCStd new.FCStd"
+            ) from None
+        new_file = ("does not exist", "exists on disk, but not in")
+        no_commits_yet = f"invalid object name '{commit.lower()}'"  # a fresh repo
+        if any(text in message for text in new_file) or no_commits_yet in message:
+            return None
+        raise YcadError(f"git couldn't read {path}: {message.strip()}") from None
     return io.BytesIO(result.stdout)
 
 
@@ -887,18 +1009,55 @@ def decimals_setting(args: list[str]) -> int:
     return int(text)
 
 
+USAGE = """usage:
+  git ycad diff file.FCStd          what changed since the last commit
+  git ycad old.FCStd new.FCStd      compare two files
+options:
+  --decimals N                      decimals to show (or: git config ycad.decimals N)"""
+
+
+def compare(args: list[str]) -> None:
+    """Read the two versions the arguments name, and print what changed."""
+    if len(args) == 1:
+        committed = git_version(args[0])
+        if committed is None:  # like git: a brand-new file is all additions
+            print(
+                f"ycad: {args[0]} isn't in the last commit yet: all of it is new",
+                file=sys.stderr,
+            )
+            old = read_model([])
+        else:
+            old = read_file(committed, f"{args[0]} (last commit)")
+        if committed is not None and not os.path.exists(args[0]):
+            print(f"ycad: {args[0]} was deleted: all of it is removed", file=sys.stderr)
+            new = read_model([])
+        else:
+            new = read_file(args[0])
+    elif len(args) == 2:
+        old = read_file(args[0])
+        new = read_file(args[1])
+    else:
+        raise YcadError(f"expected one or two files, got {len(args)}\n{USAGE}")
+    show_changes(old, new)
+
+
 def main() -> None:
     global DECIMALS  # change the module-level setting, not a local copy
     args = sys.argv[1:]
     if args and args[0] == "diff":
         args = args[1:]
+    if not args or args[0] in ("-h", "--help"):
+        print(USAGE)
+        return
     DECIMALS = decimals_setting(args)
-
-    if len(args) == 1:
-        old = read_file(git_version(args[0]))
-        new = read_file(args[0])
-    else:
-        old = read_file(args[0])
-        new = read_file(args[1])
-
-    show_changes(old, new)
+    try:
+        compare(args)
+    except YcadError as error:
+        sys.exit(f"ycad: {error}")
+    except Exception as error:  # a bug in ycad: say so plainly, not a traceback
+        if os.environ.get("YCAD_DEBUG"):
+            raise
+        sys.exit(
+            f"ycad: unexpected problem ({type(error).__name__}: {error}).\n"
+            "Please report it with the file; run with YCAD_DEBUG=1 for details."
+        )
